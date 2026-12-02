@@ -1,11 +1,13 @@
--- A Bizarre Run :: Horse Tuner + Silent Aim FOV v3.1
+-- A Bizarre Run :: Horse Tuner + Silent Aim FOV v3.2
 -- modules: cavalo (speed + quick-brake) + silent aim p/ M1 e Steel Balls
+-- FPS-tuned: 30Hz target pick, 500-stud range filter, cached NPC list, LOS raycast only on winner.
 -- GUI tem minimize (clique no "—"). DEACTIVATE ALL restaura tudo ao stock.
 
 local Players          = game:GetService("Players")
 local RunService       = game:GetService("RunService")
 local UserInputService = game:GetService("UserInputService")
 local Workspace        = game:GetService("Workspace")
+
 local lp     = Players.LocalPlayer
 local camera = Workspace.CurrentCamera
 
@@ -31,19 +33,43 @@ local AIM = {
     visualize   = true,
 }
 
-local SPEED_KEYS = {"speed","walk","walkspeed","velocity","run","gallop","horse","mount","maxspeed","topspeed","sprint","boost"}
+local SPEED_KEYS = {
+    "speed","walk","walkspeed","velocity","run","gallop","horse","mount",
+    "maxspeed","topspeed","sprint","boost"
+}
 
-local horseSnapshots, horseConnections, horseBound = {}, {}, false
+local horseSnapshots   = {}
+local horseConnections = {}
+local horseBound       = false
 local idleSince
-local aimTarget, aimTargetPart, silentAimInstalled = nil, nil, false
+
+local aimTarget, aimTargetPart     = nil, nil
+local silentAimInstalled            = false
 local origIndex, origNamecall
+
+local npcCache, lastNpcScan = {}, 0
+local pickTick   = 0
+local MAX_RANGE  = 500
+
 local mainConn, gui
 
 local function round(n, d) d = d or 1; return math.floor(n/d + 0.5) * d end
-local function isAlive(char) if not char or not char.Parent then return false end local h = char:FindFirstChildOfClass("Humanoid") return h and h.Health > 0 end
-local function partOf(char) return char:FindFirstChild(AIM.aimPart) or char:FindFirstChild("Head") or char:FindFirstChild("HumanoidRootPart") or char.PrimaryPart end
+local function isAlive(char)
+    if not char or not char.Parent then return false end
+    local h = char:FindFirstChildOfClass("Humanoid")
+    return h and h.Health > 0
+end
+local function partOf(char)
+    return char:FindFirstChild(AIM.aimPart)
+        or char:FindFirstChild("Head")
+        or char:FindFirstChild("HumanoidRootPart")
+        or char.PrimaryPart
+end
 local function notify(msg) print("[BRSuite]", msg) end
 
+----------------------------------------------------------------
+-- HORSE MODULE
+----------------------------------------------------------------
 local function currentMount()
     local char = lp.Character; if not char then return nil end
     local hum = char:FindFirstChildOfClass("Humanoid"); if not hum then return nil end
@@ -119,7 +145,10 @@ local function restoreHorse(mount)
     local snap = horseSnapshots[mount]
     if not snap or not mount or not mount.Parent then return end
     local hum = mount:FindFirstChildOfClass("Humanoid")
-    if hum then if snap.ws then hum.WalkSpeed = snap.ws end if snap.jp then hum.JumpPower = snap.jp end end
+    if hum then
+        if snap.ws then hum.WalkSpeed = snap.ws end
+        if snap.jp then hum.JumpPower = snap.jp end
+    end
     for v, orig in pairs(snap.values) do if v.Parent then v.Value = orig end end
     for name, orig in pairs(snap.attrs) do mount:SetAttribute(name, orig) end
     horseSnapshots[mount] = nil
@@ -144,21 +173,53 @@ local function unbindHorse(restoreAll)
     end
 end
 
+----------------------------------------------------------------
+-- AIM MODULE
+----------------------------------------------------------------
+local function refreshNpcCache()
+    npcCache = {}
+    local lpChar = lp.Character
+    for _, m in ipairs(Workspace:GetDescendants()) do
+        if m:IsA("Model") and m ~= lpChar and not Players:GetPlayerFromCharacter(m)
+           and m:FindFirstChildOfClass("Humanoid") then
+            npcCache[#npcCache+1] = m
+        end
+    end
+end
+
 local function listTargets()
     local out = {}
+    local camPos = camera.CFrame.Position
+    local maxDistSq = MAX_RANGE * MAX_RANGE
+
     for _, p in ipairs(Players:GetPlayers()) do
         if p ~= lp and p.Character and isAlive(p.Character) then
             if not (AIM.teamCheck and lp.Team and p.Team == lp.Team) then
                 local part = partOf(p.Character)
-                if part then out[#out+1] = { char = p.Character, part = part } end
+                if part and (part.Position - camPos).Magnitude <= MAX_RANGE then
+                    out[#out+1] = { char = p.Character, part = part }
+                end
             end
         end
     end
+
     if AIM.includeNPCs then
-        for _, m in ipairs(Workspace:GetDescendants()) do
-            if m:IsA("Model") and m ~= lp.Character and not Players:GetPlayerFromCharacter(m) and isAlive(m) then
+        if os.clock() - lastNpcScan > 2 then
+            refreshNpcCache()
+            lastNpcScan = os.clock()
+        end
+        for i = #npcCache, 1, -1 do
+            local m = npcCache[i]
+            if not m or not m.Parent or not isAlive(m) then
+                table.remove(npcCache, i)
+            else
                 local part = partOf(m)
-                if part then out[#out+1] = { char = m, part = part } end
+                if part then
+                    local d = part.Position - camPos
+                    if (d.X*d.X + d.Y*d.Y + d.Z*d.Z) <= maxDistSq then
+                        out[#out+1] = { char = m, part = part }
+                    end
+                end
             end
         end
     end
@@ -186,6 +247,7 @@ local function pickTarget()
     local vpY    = camera.ViewportSize.Y
     local fovPx  = (AIM.fovDegrees * 0.5) * (vpY / camera.FieldOfView)
     local originPos = camera.CFrame.Position
+
     local best, bestDist, bestPart
     for _, t in ipairs(listTargets()) do
         local pos = predicted(t.part)
@@ -193,12 +255,13 @@ local function pickTarget()
         if onScreen and screen.Z > 0 then
             local pix = Vector2.new(screen.X, screen.Y) - center
             local dist = pix.Magnitude
-            if dist <= fovPx and losClear(originPos, t.part) then
-                if not bestDist or dist < bestDist then
-                    best, bestDist, bestPart = t, dist, t.part
-                end
+            if dist <= fovPx and (not bestDist or dist < bestDist) then
+                best, bestDist, bestPart = t, dist, t.part
             end
         end
+    end
+    if best and AIM.checkWalls and not losClear(originPos, bestPart) then
+        best, bestPart = nil, nil
     end
     aimTarget, aimTargetPart = best, bestPart
 end
@@ -209,17 +272,24 @@ local function installSilentAim()
         warn("[BRSuite] executor sem hookmetamethod — silent aim indisponivel")
         return
     end
-    pcall(function()
+    local success = pcall(function()
         origIndex = hookmetamethod(game, "__index", function(self, key)
             if AIM.enabled and aimTargetPart and typeof(self) == "Instance" and self.ClassName == "PlayerMouse" then
-                if key == "Hit" then return CFrame.new(predicted(aimTargetPart))
-                elseif key == "Target" then return aimTargetPart
-                elseif key == "X" then local s = camera:WorldToViewportPoint(predicted(aimTargetPart)); return math.floor(s.X)
-                elseif key == "Y" then local s = camera:WorldToViewportPoint(predicted(aimTargetPart)); return math.floor(s.Y)
+                if key == "Hit" then
+                    return CFrame.new(predicted(aimTargetPart))
+                elseif key == "Target" then
+                    return aimTargetPart
+                elseif key == "X" then
+                    local s = camera:WorldToViewportPoint(predicted(aimTargetPart))
+                    return math.floor(s.X)
+                elseif key == "Y" then
+                    local s = camera:WorldToViewportPoint(predicted(aimTargetPart))
+                    return math.floor(s.Y)
                 end
             end
             return origIndex(self, key)
         end)
+
         origNamecall = hookmetamethod(game, "__namecall", function(self, ...)
             local method = getnamecallmethod()
             if AIM.enabled and aimTargetPart and method == "Raycast" and typeof(self) == "Instance" then
@@ -232,17 +302,29 @@ local function installSilentAim()
             end
             return origNamecall(self, ...)
         end)
-        silentAimInstalled = true
     end)
+    if success then
+        silentAimInstalled = true
+        notify("silent aim hooks installed")
+    end
 end
 
 local function neutralizeAim() aimTarget, aimTargetPart = nil, nil end
 
+----------------------------------------------------------------
+-- VISUALIZE
+----------------------------------------------------------------
 local fovCircle, tgtDot
 local function initDraw()
     if not Drawing then return end
-    fovCircle = Drawing.new("Circle"); fovCircle.Thickness = 2; fovCircle.NumSides = 64; fovCircle.Color = Color3.fromRGB(255,100,255); fovCircle.Filled = false; fovCircle.Transparency = 1; fovCircle.Visible = false
-    tgtDot = Drawing.new("Circle"); tgtDot.Thickness = 2; tgtDot.NumSides = 24; tgtDot.Radius = 6; tgtDot.Color = Color3.fromRGB(0,255,170); tgtDot.Filled = true; tgtDot.Transparency = 1; tgtDot.Visible = false
+    fovCircle = Drawing.new("Circle")
+    fovCircle.Thickness = 2; fovCircle.NumSides = 64
+    fovCircle.Color = Color3.fromRGB(255,100,255)
+    fovCircle.Filled = false; fovCircle.Transparency = 1; fovCircle.Visible = false
+    tgtDot = Drawing.new("Circle")
+    tgtDot.Thickness = 2; tgtDot.NumSides = 24; tgtDot.Radius = 6
+    tgtDot.Color = Color3.fromRGB(0,255,170)
+    tgtDot.Filled = true; tgtDot.Transparency = 1; tgtDot.Visible = false
 end
 
 local function updateDraw()
@@ -255,45 +337,64 @@ local function updateDraw()
     fovCircle.Visible = show
     if show and aimTargetPart then
         local s, on = camera:WorldToViewportPoint(predicted(aimTargetPart))
-        if on then tgtDot.Position = Vector2.new(s.X, s.Y); tgtDot.Visible = true else tgtDot.Visible = false end
+        if on then tgtDot.Position = Vector2.new(s.X, s.Y); tgtDot.Visible = true
+        else tgtDot.Visible = false end
     else tgtDot.Visible = false end
 end
 
+----------------------------------------------------------------
+-- MAIN LOOP
+----------------------------------------------------------------
 local function bindMain()
     if mainConn then return end
     mainConn = RunService.RenderStepped:Connect(function()
-        if AIM.enabled then pickTarget() end
+        if AIM.enabled then
+            pickTick = pickTick + 1
+            if pickTick >= 2 then
+                pickTick = 0
+                pickTarget()
+            end
+        end
         updateDraw()
     end)
 end
 
+----------------------------------------------------------------
+-- GUI
+----------------------------------------------------------------
 local existing = lp:FindFirstChildOfClass("PlayerGui"):FindFirstChild("BRSuite")
 if existing then existing:Destroy() end
 
 gui = Instance.new("ScreenGui")
-gui.Name = "BRSuite"; gui.ResetOnSpawn = false; gui.IgnoreGuiInset = true
+gui.Name = "BRSuite"
+gui.ResetOnSpawn = false; gui.IgnoreGuiInset = true
 gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
 gui.Parent = lp:FindFirstChildOfClass("PlayerGui")
 
 local FULL_H, COMPACT_H = 520, 44
+
 local root = Instance.new("Frame")
-root.Size = UDim2.fromOffset(300, FULL_H); root.Position = UDim2.fromOffset(40, 120)
-root.BackgroundColor3 = Color3.fromRGB(18, 18, 24); root.BorderSizePixel = 0
-root.Active = true; root.Draggable = true; root.ClipsDescendants = true
-root.Parent = gui
+root.Size = UDim2.fromOffset(300, FULL_H)
+root.Position = UDim2.fromOffset(40, 120)
+root.BackgroundColor3 = Color3.fromRGB(18, 18, 24)
+root.BorderSizePixel = 0; root.Active = true; root.Draggable = true
+root.ClipsDescendants = true; root.Parent = gui
 Instance.new("UICorner", root).CornerRadius = UDim.new(0, 10)
-local stroke = Instance.new("UIStroke", root); stroke.Color = Color3.fromRGB(80,80,110); stroke.Thickness = 1
+local stroke = Instance.new("UIStroke", root)
+stroke.Color = Color3.fromRGB(80,80,110); stroke.Thickness = 1
 
 local title = Instance.new("TextLabel")
 title.Size = UDim2.new(1, -60, 0, 24); title.Position = UDim2.fromOffset(10, 6)
-title.BackgroundTransparency = 1; title.Text = "A Bizarre Run Suite v3.1"
+title.BackgroundTransparency = 1
+title.Text = "A Bizarre Run Suite v3.2"
 title.Font = Enum.Font.GothamBold; title.TextSize = 15
 title.TextColor3 = Color3.fromRGB(240,240,255); title.TextXAlignment = Enum.TextXAlignment.Left
 title.Parent = root
 
 local subtitle = Instance.new("TextLabel")
 subtitle.Size = UDim2.new(1, -60, 0, 14); subtitle.Position = UDim2.fromOffset(10, 28)
-subtitle.BackgroundTransparency = 1; subtitle.Text = "horse tuner + silent aim FOV"
+subtitle.BackgroundTransparency = 1
+subtitle.Text = "horse tuner + silent aim FOV"
 subtitle.Font = Enum.Font.Gotham; subtitle.TextSize = 11
 subtitle.TextColor3 = Color3.fromRGB(150,150,170); subtitle.TextXAlignment = Enum.TextXAlignment.Left
 subtitle.Parent = root
@@ -306,18 +407,19 @@ minBtn.TextColor3 = Color3.fromRGB(240,240,255); minBtn.AutoButtonColor = false
 minBtn.Parent = root
 Instance.new("UICorner", minBtn).CornerRadius = UDim.new(0, 6)
 
-local body = Instance.new("Frame")
-body.Size = UDim2.new(1, 0, 1, -46); body.Position = UDim2.fromOffset(0, 46)
-body.BackgroundTransparency = 1; body.Parent = root
-
 local minimized = false
+local body
 minBtn.MouseButton1Click:Connect(function()
     minimized = not minimized
     root.Size = UDim2.fromOffset(300, minimized and COMPACT_H or FULL_H)
     minBtn.Text = minimized and "+" or "—"
     subtitle.Visible = not minimized
-    body.Visible = not minimized
+    if body then body.Visible = not minimized end
 end)
+
+body = Instance.new("Frame")
+body.Size = UDim2.new(1, 0, 1, -46); body.Position = UDim2.fromOffset(0, 46)
+body.BackgroundTransparency = 1; body.Parent = root
 
 local function makeToggle(parent, y, label, default, onChange)
     local btn = Instance.new("TextButton")
@@ -372,7 +474,9 @@ local function makeSlider(parent, y, label, minV, maxV, default, step, onChange)
         end
     end)
     UserInputService.InputEnded:Connect(function(io)
-        if io.UserInputType == Enum.UserInputType.MouseButton1 or io.UserInputType == Enum.UserInputType.Touch then dragging = false end
+        if io.UserInputType == Enum.UserInputType.MouseButton1 or io.UserInputType == Enum.UserInputType.Touch then
+            dragging = false
+        end
     end)
     UserInputService.InputChanged:Connect(function(io)
         if dragging and (io.UserInputType == Enum.UserInputType.MouseMovement or io.UserInputType == Enum.UserInputType.Touch) then
@@ -427,4 +531,4 @@ end)
 
 initDraw()
 bindMain()
-notify("v3.1 live — horse tuner (quick-stop) + silent aim FOV.")
+notify("v3.2 live — horse tuner + silent aim (FPS-tuned: 30Hz pick, 500-stud range, cached NPCs).")
