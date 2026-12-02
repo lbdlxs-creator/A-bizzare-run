@@ -1,6 +1,6 @@
--- A Bizarre Run :: Horse Tuner + Silent Aim FOV v3.2
+-- A Bizarre Run :: Horse Tuner + Silent Aim FOV v3.3
 -- modules: cavalo (speed + quick-brake) + silent aim p/ M1 e Steel Balls
--- FPS-tuned: 30Hz target pick, 500-stud range filter, cached NPC list, LOS raycast only on winner.
+-- LEAN hook (no __namecall), cached mouse pointer, 20Hz pick, Heartbeat loop.
 -- GUI tem minimize (clique no "—"). DEACTIVATE ALL restaura tudo ao stock.
 
 local Players          = game:GetService("Players")
@@ -8,8 +8,9 @@ local RunService       = game:GetService("RunService")
 local UserInputService = game:GetService("UserInputService")
 local Workspace        = game:GetService("Workspace")
 
-local lp     = Players.LocalPlayer
-local camera = Workspace.CurrentCamera
+local lp          = Players.LocalPlayer
+local camera      = Workspace.CurrentCamera
+local playerMouse = lp:GetMouse()  -- cached pointer for fast == compare in hook
 
 local HORSE = {
     enabled     = false,
@@ -33,24 +34,15 @@ local AIM = {
     visualize   = true,
 }
 
-local SPEED_KEYS = {
-    "speed","walk","walkspeed","velocity","run","gallop","horse","mount",
-    "maxspeed","topspeed","sprint","boost"
-}
+local SPEED_KEYS = {"speed","walk","walkspeed","velocity","run","gallop","horse","mount","maxspeed","topspeed","sprint","boost"}
 
-local horseSnapshots   = {}
-local horseConnections = {}
-local horseBound       = false
+local horseSnapshots, horseConnections, horseBound = {}, {}, false
 local idleSince
-
-local aimTarget, aimTargetPart     = nil, nil
-local silentAimInstalled            = false
-local origIndex, origNamecall
-
+local aimTarget, aimTargetPart, silentAimInstalled = nil, nil, false
+local origIndex
 local npcCache, lastNpcScan = {}, 0
-local pickTick   = 0
-local MAX_RANGE  = 500
-
+local pickTick, drawTick = 0, 0
+local MAX_RANGE = 500
 local mainConn, gui
 
 local function round(n, d) d = d or 1; return math.floor(n/d + 0.5) * d end
@@ -60,10 +52,8 @@ local function isAlive(char)
     return h and h.Health > 0
 end
 local function partOf(char)
-    return char:FindFirstChild(AIM.aimPart)
-        or char:FindFirstChild("Head")
-        or char:FindFirstChild("HumanoidRootPart")
-        or char.PrimaryPart
+    return char:FindFirstChild(AIM.aimPart) or char:FindFirstChild("Head")
+        or char:FindFirstChild("HumanoidRootPart") or char.PrimaryPart
 end
 local function notify(msg) print("[BRSuite]", msg) end
 
@@ -191,22 +181,22 @@ local function listTargets()
     local out = {}
     local camPos = camera.CFrame.Position
     local maxDistSq = MAX_RANGE * MAX_RANGE
-
     for _, p in ipairs(Players:GetPlayers()) do
         if p ~= lp and p.Character and isAlive(p.Character) then
             if not (AIM.teamCheck and lp.Team and p.Team == lp.Team) then
                 local part = partOf(p.Character)
-                if part and (part.Position - camPos).Magnitude <= MAX_RANGE then
-                    out[#out+1] = { char = p.Character, part = part }
+                if part then
+                    local d = part.Position - camPos
+                    if (d.X*d.X + d.Y*d.Y + d.Z*d.Z) <= maxDistSq then
+                        out[#out+1] = { char = p.Character, part = part }
+                    end
                 end
             end
         end
     end
-
     if AIM.includeNPCs then
         if os.clock() - lastNpcScan > 2 then
-            refreshNpcCache()
-            lastNpcScan = os.clock()
+            refreshNpcCache(); lastNpcScan = os.clock()
         end
         for i = #npcCache, 1, -1 do
             local m = npcCache[i]
@@ -247,7 +237,6 @@ local function pickTarget()
     local vpY    = camera.ViewportSize.Y
     local fovPx  = (AIM.fovDegrees * 0.5) * (vpY / camera.FieldOfView)
     local originPos = camera.CFrame.Position
-
     local best, bestDist, bestPart
     for _, t in ipairs(listTargets()) do
         local pos = predicted(t.part)
@@ -272,40 +261,19 @@ local function installSilentAim()
         warn("[BRSuite] executor sem hookmetamethod — silent aim indisponivel")
         return
     end
+    -- ONLY __index (NOT __namecall). pointer compare = O(1), no typeof per access.
     local success = pcall(function()
         origIndex = hookmetamethod(game, "__index", function(self, key)
-            if AIM.enabled and aimTargetPart and typeof(self) == "Instance" and self.ClassName == "PlayerMouse" then
-                if key == "Hit" then
-                    return CFrame.new(predicted(aimTargetPart))
-                elseif key == "Target" then
-                    return aimTargetPart
-                elseif key == "X" then
-                    local s = camera:WorldToViewportPoint(predicted(aimTargetPart))
-                    return math.floor(s.X)
-                elseif key == "Y" then
-                    local s = camera:WorldToViewportPoint(predicted(aimTargetPart))
-                    return math.floor(s.Y)
-                end
+            if self == playerMouse and AIM.enabled and aimTargetPart then
+                if key == "Hit"    then return CFrame.new(predicted(aimTargetPart)) end
+                if key == "Target" then return aimTargetPart end
             end
             return origIndex(self, key)
-        end)
-
-        origNamecall = hookmetamethod(game, "__namecall", function(self, ...)
-            local method = getnamecallmethod()
-            if AIM.enabled and aimTargetPart and method == "Raycast" and typeof(self) == "Instance" then
-                local args = { ... }
-                local origin, dir = args[1], args[2]
-                if typeof(origin) == "Vector3" and typeof(dir) == "Vector3" then
-                    args[2] = (predicted(aimTargetPart) - origin).Unit * dir.Magnitude
-                    return origNamecall(self, table.unpack(args))
-                end
-            end
-            return origNamecall(self, ...)
         end)
     end)
     if success then
         silentAimInstalled = true
-        notify("silent aim hooks installed")
+        notify("silent aim hook installed (lean)")
     end
 end
 
@@ -343,19 +311,23 @@ local function updateDraw()
 end
 
 ----------------------------------------------------------------
--- MAIN LOOP
+-- MAIN LOOP (Heartbeat, throttled)
 ----------------------------------------------------------------
 local function bindMain()
     if mainConn then return end
-    mainConn = RunService.RenderStepped:Connect(function()
+    mainConn = RunService.Heartbeat:Connect(function()
         if AIM.enabled then
             pickTick = pickTick + 1
-            if pickTick >= 2 then
+            if pickTick >= 3 then  -- ~20Hz pick
                 pickTick = 0
                 pickTarget()
             end
         end
-        updateDraw()
+        drawTick = drawTick + 1
+        if drawTick >= 2 then  -- ~30Hz GUI redraw
+            drawTick = 0
+            updateDraw()
+        end
     end)
 end
 
@@ -372,7 +344,6 @@ gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
 gui.Parent = lp:FindFirstChildOfClass("PlayerGui")
 
 local FULL_H, COMPACT_H = 520, 44
-
 local root = Instance.new("Frame")
 root.Size = UDim2.fromOffset(300, FULL_H)
 root.Position = UDim2.fromOffset(40, 120)
@@ -385,16 +356,14 @@ stroke.Color = Color3.fromRGB(80,80,110); stroke.Thickness = 1
 
 local title = Instance.new("TextLabel")
 title.Size = UDim2.new(1, -60, 0, 24); title.Position = UDim2.fromOffset(10, 6)
-title.BackgroundTransparency = 1
-title.Text = "A Bizarre Run Suite v3.2"
+title.BackgroundTransparency = 1; title.Text = "A Bizarre Run Suite v3.3"
 title.Font = Enum.Font.GothamBold; title.TextSize = 15
 title.TextColor3 = Color3.fromRGB(240,240,255); title.TextXAlignment = Enum.TextXAlignment.Left
 title.Parent = root
 
 local subtitle = Instance.new("TextLabel")
 subtitle.Size = UDim2.new(1, -60, 0, 14); subtitle.Position = UDim2.fromOffset(10, 28)
-subtitle.BackgroundTransparency = 1
-subtitle.Text = "horse tuner + silent aim FOV"
+subtitle.BackgroundTransparency = 1; subtitle.Text = "horse tuner + silent aim FOV"
 subtitle.Font = Enum.Font.Gotham; subtitle.TextSize = 11
 subtitle.TextColor3 = Color3.fromRGB(150,150,170); subtitle.TextXAlignment = Enum.TextXAlignment.Left
 subtitle.Parent = root
@@ -474,9 +443,7 @@ local function makeSlider(parent, y, label, minV, maxV, default, step, onChange)
         end
     end)
     UserInputService.InputEnded:Connect(function(io)
-        if io.UserInputType == Enum.UserInputType.MouseButton1 or io.UserInputType == Enum.UserInputType.Touch then
-            dragging = false
-        end
+        if io.UserInputType == Enum.UserInputType.MouseButton1 or io.UserInputType == Enum.UserInputType.Touch then dragging = false end
     end)
     UserInputService.InputChanged:Connect(function(io)
         if dragging and (io.UserInputType == Enum.UserInputType.MouseMovement or io.UserInputType == Enum.UserInputType.Touch) then
@@ -531,4 +498,4 @@ end)
 
 initDraw()
 bindMain()
-notify("v3.2 live — horse tuner + silent aim (FPS-tuned: 30Hz pick, 500-stud range, cached NPCs).")
+notify("v3.3 live — horse tuner + silent aim (lean: no namecall hook, O(1) mouse compare, 20Hz pick).")
