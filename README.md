@@ -1,11 +1,18 @@
--- A Bizarre Run :: Horse Tuner v3.5 (dual-mode + raw velocity)
+-- A Bizarre Run :: BR Suite v4.2
 -- Built by Olivia -- https://discord.gg/ojailbreaks
+-- Potassium / UNC-compatible executor expected.
 
+if getgenv().BRSuite then pcall(getgenv().BRSuite.unload) end
+local Suite = {}
+getgenv().BRSuite = Suite
+
+----------------------------------------------------------------
 local Players    = game:GetService("Players")
 local RunService = game:GetService("RunService")
 local UserInput  = game:GetService("UserInputService")
 local Workspace  = game:GetService("Workspace")
 local CoreGui    = game:GetService("CoreGui")
+local ReplStor   = game:GetService("ReplicatedStorage")
 
 local lp  = Players.LocalPlayer
 local cam = Workspace.CurrentCamera
@@ -14,261 +21,156 @@ local cam = Workspace.CurrentCamera
 -- CONFIG
 ----------------------------------------------------------------
 local HORSE = {
-    enabled      = false,
-    targetSpeed  = 80,
-    jumpBoost    = 120,
-    -- override mode: "auto" | "humanoid" | "velocity" | "both"
-    mode         = "both",
-    -- anti-slide
-    hardBrake    = true,
-    brakeMult    = 0.05,   -- 0.05 = kill 95% of XZ on release
-    idleSpeed    = 0,
-    downforce    = -60,
-    -- velocity push (pushes mount forward on W)
-    velocityPush = true,
-    pushScale    = 1.0,    -- multiplier on target speed
-    keepY        = true,
+    enabled       = false,
+    targetSpeed   = 80,
+    jumpBoost     = 90,
+    mode          = "auto",     -- "auto" | "humanoid" | "velocity"
+    keepGravity   = true,
+    stickToGround = true,
+    maxAirborne   = 6,
+    downforce     = -80,
+    hardBrake     = true,
+    brakeMult     = 0.02,
+    restoreOnIdle = true,
 }
 
--- list of every name we consider a speed/jump key (exact match)
+local AIM = {
+    enabled            = false,
+    fovDegrees         = 110,
+    aimPart            = "Head",
+    includeNPCs        = true,
+    teamCheck          = false,
+    checkWalls         = false,
+    prediction         = 0.25,
+    visualize          = true,
+    mouseHook          = true,
+    remoteHook         = true,
+    useAdvancedPredict = true,
+    projectileSpeed    = 180,
+    remotePat          = "hit damage shoot fire attack bullet throw ball spin launch release steel stand use skill ability projectile cast activate barrage rush zoom",
+}
+
 local SPEED_KEYS = {
     "WalkSpeed","RunSpeed","SprintSpeed","HorseSpeed","MountSpeed",
     "MoveSpeed","BaseSpeed","MaxSpeed","Speed","CurrentSpeed",
     "TopSpeed","GallopSpeed","TrotSpeed","Stamina",
 }
-local JUMP_KEYS = {
-    "JumpPower","JumpHeight","HorseJump","MountJump","JumpBoost",
-}
+local JUMP_KEYS = { "JumpPower","JumpHeight","HorseJump","MountJump","JumpBoost" }
 
-local function keyMatches(name, list)
+local function matches(name, list)
     for _, k in ipairs(list) do if name == k then return true end end
     return false
 end
 
 ----------------------------------------------------------------
--- CHAR / MOUNT RESOLVER (handles seated + character-is-mount)
+-- CHAR / MOUNT
 ----------------------------------------------------------------
 local function getChar() return lp.Character or lp.CharacterAdded:Wait() end
-
-local function getCharHumanoid()
-    local c = getChar()
-    return c:FindFirstChildOfClass("Humanoid"), c
-end
-
-local function getCharRoot()
+local function getHum()  return getChar():FindFirstChildOfClass("Humanoid") end
+local function getRoot()
     local c = getChar()
     return c:FindFirstChild("HumanoidRootPart")
         or c:FindFirstChild("Torso")
-        or c:FindFirstChildWhichIsA("BasePart"), c
+        or c:FindFirstChildWhichIsA("BasePart")
 end
 
--- find a mount model: seated vehicle OR a Model in character tree with "horse" tag
 local function findSeatedMount()
-    local hum = getCharHumanoid()
-    if not hum or not hum.SeatPart then return nil end
-    local node = hum.SeatPart.Parent
-    while node and node ~= Workspace do
-        if node:IsA("Model") and node ~= getChar() then
-            if node:FindFirstChildOfClass("Humanoid") or node.PrimaryPart or node:FindFirstChildWhichIsA("BasePart") then
-                return node
-            end
+    local h = getHum(); if not h or not h.SeatPart then return nil end
+    local n = h.SeatPart.Parent
+    while n and n ~= Workspace do
+        if n:IsA("Model") and n ~= getChar()
+        and (n:FindFirstChildOfClass("Humanoid") or n.PrimaryPart or n:FindFirstChildWhichIsA("BasePart")) then
+            return n
         end
-        node = node.Parent
+        n = n.Parent
     end
     return nil
 end
 
--- some bizarre-run variants have horse welded to character or as a child model
 local function findWeldedMount()
     local c = getChar()
     for _, d in ipairs(c:GetChildren()) do
-        if d:IsA("Model") and d:FindFirstChildWhichIsA("BasePart") then
-            local n = d.Name:lower()
-            if n:find("horse") or n:find("mount") or n:find("steed") then
-                return d
-            end
-        end
+        local nm = d.Name:lower()
+        if d:IsA("Model") and d:FindFirstChildWhichIsA("BasePart")
+        and (nm:find("horse") or nm:find("mount") or nm:find("steed")) then return d end
     end
     for _, d in ipairs(Workspace:GetDescendants()) do
-        if d:IsA("Model") and d:GetAttribute("Owner") == lp.UserId then
-            return d
-        end
+        if d:IsA("Model") and d:GetAttribute("Owner") == lp.UserId then return d end
     end
     return nil
 end
 
--- resolver: returns {model, root, humanoid}; falls back to the character itself
 local function resolveMount()
     local m = findSeatedMount() or findWeldedMount()
     if m then
-        local h = m:FindFirstChildOfClass("Humanoid")
-        local r = m.PrimaryPart
-            or m:FindFirstChild("HumanoidRootPart")
-            or m:FindFirstChild("Torso")
-            or m:FindFirstChildWhichIsA("BasePart")
-        return { model = m, root = r, hum = h, isChar = false }
+        local r = m.PrimaryPart or m:FindFirstChild("HumanoidRootPart")
+            or m:FindFirstChild("Torso") or m:FindFirstChildWhichIsA("BasePart")
+        return { model=m, root=r, hum=m:FindFirstChildOfClass("Humanoid"), isChar=false }
     end
-    -- fallback: you ARE the horse
-    local hum, c = getCharHumanoid()
-    local root   = getCharRoot()
-    return { model = c, root = root, hum = hum, isChar = true }
+    return { model=getChar(), root=getRoot(), hum=getHum(), isChar=true }
+end
+
+local function clientOwns(part)
+    if not part then return false end
+    if part.Anchored then return false end
+    local ok, owner = pcall(part.GetNetworkOwner, part)
+    if not ok then return false end
+    return owner == lp
 end
 
 ----------------------------------------------------------------
--- SNAPSHOT
+-- GROUND / RAYCAST
+----------------------------------------------------------------
+local rc = RaycastParams.new()
+rc.FilterType = Enum.RaycastFilterType.Exclude
+rc.IgnoreWater = true
+
+local function groundInfo(root)
+    if not root then return nil, math.huge end
+    rc.FilterDescendantsInstances = { getChar(), root.Parent }
+    local hit = Workspace:Raycast(root.Position, Vector3.new(0, -500, 0), rc)
+    if hit then return hit, (root.Position.Y - hit.Position.Y) end
+    return nil, math.huge
+end
+
+----------------------------------------------------------------
+-- INPUT SIGNAL (MoveDirection covers all input types)
+----------------------------------------------------------------
+local function wishDir()
+    local hum = getHum()
+    if not hum then return Vector3.zero, false end
+    local md = hum.MoveDirection
+    if md.Magnitude < 0.05 then return Vector3.zero, false end
+    return Vector3.new(md.X, 0, md.Z).Unit, true
+end
+
+----------------------------------------------------------------
+-- SNAPSHOTS / RESTORE
 ----------------------------------------------------------------
 local snapshots = {}
 
-local function snapshotTarget(mount)
+local function snapshot(mount)
     if not mount or not mount.model then return end
-    if snapshots[mount.model] then return snapshots[mount.model] end
+    if snapshots[mount.model] then return end
     local snap = { hum = {}, vals = {}, attrs = {} }
     if mount.hum then
-        snap.hum.WalkSpeed = mount.hum.WalkSpeed
-        snap.hum.JumpPower = mount.hum.JumpPower
+        snap.hum.WalkSpeed     = mount.hum.WalkSpeed
+        snap.hum.JumpPower     = mount.hum.JumpPower
+        snap.hum.UseJumpPower  = mount.hum.UseJumpPower
+        snap.hum.PlatformStand = mount.hum.PlatformStand
     end
     for _, d in ipairs(mount.model:GetDescendants()) do
-        if d:IsA("NumberValue") or d:IsA("IntValue") then
-            if keyMatches(d.Name, SPEED_KEYS) or keyMatches(d.Name, JUMP_KEYS) then
-                snap.vals[d] = d.Value
-            end
+        if (d:IsA("NumberValue") or d:IsA("IntValue"))
+        and (matches(d.Name, SPEED_KEYS) or matches(d.Name, JUMP_KEYS)) then
+            snap.vals[d] = d.Value
         end
     end
     for name, val in pairs(mount.model:GetAttributes()) do
-        if keyMatches(name, SPEED_KEYS) or keyMatches(name, JUMP_KEYS) then
+        if matches(name, SPEED_KEYS) or matches(name, JUMP_KEYS) then
             snap.attrs[name] = val
         end
     end
-    -- also scan character for when you ARE the horse
-    if not mount.isChar then
-        local c = getChar()
-        snap._char = { vals = {}, attrs = {} }
-        for _, d in ipairs(c:GetDescendants()) do
-            if (d:IsA("NumberValue") or d:IsA("IntValue"))
-            and (keyMatches(d.Name, SPEED_KEYS) or keyMatches(d.Name, JUMP_KEYS)) then
-                snap._char.vals[d] = d.Value
-            end
-        end
-        for name, val in pairs(c:GetAttributes()) do
-            if keyMatches(name, SPEED_KEYS) or keyMatches(name, JUMP_KEYS) then
-                snap._char.attrs[name] = val
-            end
-        end
-    end
     snapshots[mount.model] = snap
-    return snap
-end
-
-----------------------------------------------------------------
--- INPUT TRACKING
-----------------------------------------------------------------
-local wasd = { W=false,A=false,S=false,D=false }
-local function inputMoving()
-    if wasd.W or wasd.A or wasd.S or wasd.D then return true end
-    local hum = getCharHumanoid()
-    return hum and hum.MoveDirection.Magnitude > 0.1 or false
-end
-
-UserInput.InputBegan:Connect(function(i, gp)
-    if gp then return end
-    local kc = i.KeyCode
-    if kc == Enum.KeyCode.W then wasd.W = true end
-    if kc == Enum.KeyCode.A then wasd.A = true end
-    if kc == Enum.KeyCode.S then wasd.S = true end
-    if kc == Enum.KeyCode.D then wasd.D = true end
-end)
-UserInput.InputEnded:Connect(function(i)
-    local kc = i.KeyCode
-    if kc == Enum.KeyCode.W then wasd.W = false end
-    if kc == Enum.KeyCode.A then wasd.A = false end
-    if kc == Enum.KeyCode.S then wasd.S = false end
-    if kc == Enum.KeyCode.D then wasd.D = false end
-end)
-
--- wish direction from WASD relative to camera (for velocity push)
-local function wishDir()
-    local f = cam.CFrame.LookVector
-    local r = cam.CFrame.RightVector
-    f = Vector3.new(f.X, 0, f.Z).Unit
-    r = Vector3.new(r.X, 0, r.Z).Unit
-    local v = Vector3.zero
-    if wasd.W then v = v + f end
-    if wasd.S then v = v - f end
-    if wasd.D then v = v + r end
-    if wasd.A then v = v - r end
-    local hum = getCharHumanoid()
-    if v.Magnitude < 0.01 and hum and hum.MoveDirection.Magnitude > 0.1 then
-        v = Vector3.new(hum.MoveDirection.X, 0, hum.MoveDirection.Z)
-    end
-    if v.Magnitude < 0.01 then return nil end
-    return v.Unit
-end
-
-----------------------------------------------------------------
--- DRIVE (humanoid + raw velocity, dual push)
-----------------------------------------------------------------
-local function drive()
-    local mount = resolveMount()
-    if not mount or not mount.root then return end
-    snapshotTarget(mount)
-    local snap  = snapshots[mount.model]
-    local alive = inputMoving()
-    local want  = alive and HORSE.targetSpeed or HORSE.idleSpeed
-
-    -- humanoid push
-    if HORSE.mode == "humanoid" or HORSE.mode == "both" or HORSE.mode == "auto" then
-        if mount.hum then
-            mount.hum.WalkSpeed = want
-            mount.hum.JumpPower = HORSE.jumpBoost
-            mount.hum.UseJumpPower = true
-        end
-        if snap then
-            for inst,_ in pairs(snap.vals) do
-                if inst and inst.Parent then
-                    if keyMatches(inst.Name, SPEED_KEYS) then inst.Value = want
-                    elseif keyMatches(inst.Name, JUMP_KEYS) then inst.Value = HORSE.jumpBoost end
-                end
-            end
-            for name,_ in pairs(snap.attrs) do
-                if keyMatches(name, SPEED_KEYS) then mount.model:SetAttribute(name, want)
-                elseif keyMatches(name, JUMP_KEYS) then mount.model:SetAttribute(name, HORSE.jumpBoost) end
-            end
-            if snap._char then
-                local c = getChar()
-                for inst,_ in pairs(snap._char.vals) do
-                    if inst and inst.Parent then
-                        if keyMatches(inst.Name, SPEED_KEYS) then inst.Value = want
-                        elseif keyMatches(inst.Name, JUMP_KEYS) then inst.Value = HORSE.jumpBoost end
-                    end
-                end
-                for name,_ in pairs(snap._char.attrs) do
-                    if keyMatches(name, SPEED_KEYS) then c:SetAttribute(name, want)
-                    elseif keyMatches(name, JUMP_KEYS) then c:SetAttribute(name, HORSE.jumpBoost) end
-                end
-            end
-        end
-    end
-
-    -- raw velocity push
-    if HORSE.velocityPush and (HORSE.mode == "velocity" or HORSE.mode == "both") then
-        local root = mount.root
-        local v = root.AssemblyLinearVelocity
-        local dir = alive and wishDir() or nil
-        if dir and alive then
-            local speed = HORSE.targetSpeed * HORSE.pushScale
-            local newXZ = dir * speed
-            root.AssemblyLinearVelocity = Vector3.new(newXZ.X, HORSE.keepY and v.Y or newXZ.Y, newXZ.Z)
-        elseif HORSE.hardBrake and not alive then
-            local nx = v.X * HORSE.brakeMult
-            local nz = v.Z * HORSE.brakeMult
-            local ny = HORSE.keepY and v.Y or 0
-            if mount.hum and mount.hum.FloorMaterial ~= Enum.Material.Air then
-                ny = HORSE.downforce
-            end
-            root.AssemblyLinearVelocity = Vector3.new(nx, ny, nz)
-            root.AssemblyAngularVelocity = root.AssemblyAngularVelocity * HORSE.brakeMult
-        end
-    end
 end
 
 local function restoreAll()
@@ -276,84 +178,115 @@ local function restoreAll()
         if model and model.Parent then
             local hum = model:FindFirstChildOfClass("Humanoid")
             if hum then
-                if snap.hum.WalkSpeed then hum.WalkSpeed = snap.hum.WalkSpeed end
-                if snap.hum.JumpPower then hum.JumpPower = snap.hum.JumpPower end
+                if snap.hum.WalkSpeed     then hum.WalkSpeed     = snap.hum.WalkSpeed     end
+                if snap.hum.JumpPower     then hum.JumpPower     = snap.hum.JumpPower     end
+                if snap.hum.UseJumpPower  ~= nil then hum.UseJumpPower  = snap.hum.UseJumpPower end
+                if snap.hum.PlatformStand ~= nil then hum.PlatformStand = snap.hum.PlatformStand end
             end
             for inst, val in pairs(snap.vals) do
                 if inst and inst.Parent then inst.Value = val end
             end
-            for name, val in pairs(snap.attrs) do
-                model:SetAttribute(name, val)
-            end
-            if snap._char then
-                local c = getChar()
-                for inst, val in pairs(snap._char.vals) do
-                    if inst and inst.Parent then inst.Value = val end
-                end
-                for name, val in pairs(snap._char.attrs) do
-                    c:SetAttribute(name, val)
-                end
-            end
+            for name, val in pairs(snap.attrs) do model:SetAttribute(name, val) end
         end
     end
     snapshots = {}
 end
 
-local conn
-local function bind()
-    if conn then return end
-    conn = RunService.Heartbeat:Connect(function()
+----------------------------------------------------------------
+-- HORSE DRIVE
+----------------------------------------------------------------
+local function driveHumanoid(mount, want)
+    if mount.hum then
+        mount.hum.WalkSpeed    = want
+        mount.hum.JumpPower    = HORSE.jumpBoost
+        mount.hum.UseJumpPower = true
+    end
+    local snap = snapshots[mount.model]; if not snap then return end
+    for inst, _ in pairs(snap.vals) do
+        if inst and inst.Parent then
+            if matches(inst.Name, SPEED_KEYS) then inst.Value = want
+            elseif matches(inst.Name, JUMP_KEYS) then inst.Value = HORSE.jumpBoost end
+        end
+    end
+    for name, _ in pairs(snap.attrs) do
+        if matches(name, SPEED_KEYS) then mount.model:SetAttribute(name, want)
+        elseif matches(name, JUMP_KEYS) then mount.model:SetAttribute(name, HORSE.jumpBoost) end
+    end
+end
+
+local function driveVelocity(mount, want, live, dir)
+    local root = mount.root
+    if not root then return end
+    local vel = root.AssemblyLinearVelocity
+    local _, dist = groundInfo(root)
+    local grounded = dist <= HORSE.maxAirborne
+
+    if live and dir then
+        if mount.hum and HORSE.restoreOnIdle then mount.hum.PlatformStand = true end
+        local push = dir * want
+        local newY = vel.Y
+        if HORSE.keepGravity and grounded and newY > 5 then newY = 0 end
+        if HORSE.stickToGround and grounded and not UserInput:IsKeyDown(Enum.KeyCode.Space) then
+            newY = HORSE.downforce
+        end
+        root.AssemblyLinearVelocity = Vector3.new(push.X, newY, push.Z)
+    else
+        if mount.hum and HORSE.restoreOnIdle then mount.hum.PlatformStand = false end
+        if HORSE.hardBrake then
+            local nx = vel.X * HORSE.brakeMult
+            local nz = vel.Z * HORSE.brakeMult
+            local ny = HORSE.keepGravity and vel.Y or 0
+            if HORSE.stickToGround and grounded then ny = HORSE.downforce end
+            root.AssemblyLinearVelocity = Vector3.new(nx, ny, nz)
+            root.AssemblyAngularVelocity = root.AssemblyAngularVelocity * HORSE.brakeMult
+        end
+    end
+end
+
+local function drive()
+    local mount = resolveMount()
+    if not mount or not mount.root then return end
+    snapshot(mount)
+    local dir, live = wishDir()
+    local want = live and HORSE.targetSpeed or 0
+
+    local mode = HORSE.mode
+    if mode == "auto" then
+        mode = clientOwns(mount.root) and "velocity" or "humanoid"
+    end
+
+    if mode == "humanoid" then
+        driveHumanoid(mount, want)
+    else
+        driveHumanoid(mount, want)
+        driveVelocity(mount, HORSE.targetSpeed, live, dir)
+    end
+end
+
+local driveConn
+local function startHorse()
+    if driveConn then return end
+    driveConn = RunService.Heartbeat:Connect(function()
         if not HORSE.enabled then return end
         local ok, err = pcall(drive)
         if not ok then warn("[horse]", err) end
     end)
 end
-local function unbind(restore)
-    if conn then conn:Disconnect(); conn = nil end
+
+local function stopHorse(restore)
+    if driveConn then driveConn:Disconnect(); driveConn = nil end
+    local m = resolveMount()
+    if m.hum then m.hum.PlatformStand = false end
     if restore then restoreAll() end
 end
 
 ----------------------------------------------------------------
--- DIAGNOSTIC: what the mount actually is
+-- SILENT AIM
 ----------------------------------------------------------------
-local function diagnose()
-    local m = resolveMount()
-    print("------ BR DIAG ------")
-    print("mount model :", m.model and m.model:GetFullName() or "nil")
-    print("is character:", m.isChar)
-    print("root part   :", m.root and m.root:GetFullName() or "nil")
-    print("humanoid    :", m.hum and (m.hum.WalkSpeed .. " / " .. m.hum.JumpPower) or "nil")
-    if m.model then
-        local hits = {}
-        for _, d in ipairs(m.model:GetDescendants()) do
-            if (d:IsA("NumberValue") or d:IsA("IntValue")) and
-               (keyMatches(d.Name, SPEED_KEYS) or keyMatches(d.Name, JUMP_KEYS)) then
-                table.insert(hits, d:GetFullName() .. " = " .. tostring(d.Value))
-            end
-        end
-        print("values      :", #hits)
-        for _, h in ipairs(hits) do print("  ", h) end
-        print("attributes  :")
-        for name, val in pairs(m.model:GetAttributes()) do
-            if keyMatches(name, SPEED_KEYS) or keyMatches(name, JUMP_KEYS) then
-                print("  ", name, "=", val)
-            end
-        end
-    end
-    print("----------------------")
-end
+local MAX_RANGE = 1000
+local npcCache, lastScan, currentTarget, pickTick = {}, 0, nil, 0
 
-----------------------------------------------------------------
--- SILENT AIM (unchanged from v3.4, kept as module)
-----------------------------------------------------------------
-local AIM = {
-    enabled = false, fovDegrees = 120, includeNPCs = true, checkWalls = false,
-    prediction = 0.00, aimPart = "Head", teamCheck = false, visualize = true,
-}
-local MAX_RANGE = 500
-local npcCache, lastScan, currentTarget, pickCounter = {}, 0, nil, 0
-
-local function refreshNpcs()
+local function scanNPCs()
     npcCache = {}
     if not AIM.includeNPCs then return end
     for _, d in ipairs(Workspace:GetDescendants()) do
@@ -369,25 +302,27 @@ local function refreshNpcs()
 end
 
 local function listTargets()
-    local out, root = {}, getCharRoot()
+    local out, root = {}, getRoot()
     if not root then return out end
     local origin = root.Position
     for _, p in ipairs(Players:GetPlayers()) do
         if p ~= lp and p.Character then
             if (not AIM.teamCheck) or (p.Team ~= lp.Team) then
-                local part = p.Character:FindFirstChild(AIM.aimPart) or p.Character:FindFirstChild("HumanoidRootPart")
-                local h    = p.Character:FindFirstChildOfClass("Humanoid")
+                local part = p.Character:FindFirstChild(AIM.aimPart)
+                    or p.Character:FindFirstChild("HumanoidRootPart")
+                local h = p.Character:FindFirstChildOfClass("Humanoid")
                 if part and h and h.Health > 0 and (part.Position-origin).Magnitude <= MAX_RANGE then
-                    table.insert(out, { part=part, hum=h, vel=part.AssemblyLinearVelocity, model=p.Character })
+                    table.insert(out, { part=part, hum=h, model=p.Character, vel=part.AssemblyLinearVelocity })
                 end
             end
         end
     end
     if AIM.includeNPCs then
-        if tick()-lastScan > 2 then refreshNpcs() end
+        if tick()-lastScan > 2 then scanNPCs() end
         for _, e in ipairs(npcCache) do
-            if e.part and e.part.Parent and e.hum.Health > 0 and (e.part.Position-origin).Magnitude <= MAX_RANGE then
-                table.insert(out, { part=e.part, hum=e.hum, vel=e.part.AssemblyLinearVelocity, model=e.model })
+            if e.part and e.part.Parent and e.hum.Health > 0
+            and (e.part.Position-origin).Magnitude <= MAX_RANGE then
+                table.insert(out, { part=e.part, hum=e.hum, model=e.model, vel=e.part.AssemblyLinearVelocity })
             end
         end
     end
@@ -397,28 +332,28 @@ end
 local function inFov(part)
     local sp, on = cam:WorldToViewportPoint(part.Position)
     if not on then return false, math.huge end
-    local m = cam.ViewportSize/2
-    local dx, dy = sp.X-m.X, sp.Y-m.Y
-    local d = math.sqrt(dx*dx+dy*dy)
-    return d <= (AIM.fovDegrees/180)*m.Y, d
+    local m = cam.ViewportSize / 2
+    local dx, dy = sp.X - m.X, sp.Y - m.Y
+    local d = math.sqrt(dx*dx + dy*dy)
+    local r = (AIM.fovDegrees / cam.FieldOfView) * m.Y
+    return d <= r, d
 end
 
-local function losClear(fromPos, toPart)
+local function losClear(from, toPart)
     if not AIM.checkWalls then return true end
-    local p = RaycastParams.new()
-    p.FilterType = Enum.RaycastFilterType.Exclude
-    p.FilterDescendantsInstances = { getChar() }
-    local r = Workspace:Raycast(fromPos, toPart.Position-fromPos, p)
+    rc.FilterDescendantsInstances = { getChar() }
+    local r = Workspace:Raycast(from, toPart.Position - from, rc)
     if not r then return true end
     return r.Instance:IsDescendantOf(toPart.Parent)
 end
 
 local function pickTarget()
-    pickCounter = pickCounter + 1
-    if pickCounter % 3 ~= 0 then return currentTarget end
+    pickTick = pickTick + 1
+    if pickTick % 2 ~= 0 and currentTarget and currentTarget.part and currentTarget.part.Parent then
+        return currentTarget
+    end
     local best, bd = nil, math.huge
-    local root = getCharRoot()
-    if not root then return nil end
+    local root = getRoot(); if not root then return nil end
     for _, t in ipairs(listTargets()) do
         local ok, d = inFov(t.part)
         if ok and losClear(root.Position, t.part) and d < bd then best, bd = t, d end
@@ -427,55 +362,235 @@ local function pickTarget()
     return best
 end
 
-local hooked = false
-local function installAim()
-    if hooked or not hookmetamethod then
-        if not hookmetamethod then warn("[aim] executor missing hookmetamethod") end
-        return
+-- projectile lead solver for steel balls / slow projectiles
+local function leadProjectile(shooterPos, targetPos, targetVel, projSpeed)
+    local toT = targetPos - shooterPos
+    local a = targetVel:Dot(targetVel) - projSpeed * projSpeed
+    local b = 2 * toT:Dot(targetVel)
+    local c = toT:Dot(toT)
+    local disc = b*b - 4*a*c
+    if disc < 0 or math.abs(a) < 0.001 then
+        return targetPos + targetVel * (toT.Magnitude / projSpeed)
     end
-    local mt = getrawmetatable(game)
-    setreadonly(mt, false)
-    local old
-    old = hookmetamethod(game, "__index", function(self, key)
-        if AIM.enabled and typeof(self)=="Instance" and self:IsA("PlayerMouse") then
-            local t = pickTarget()
-            if t then
-                local pos = (AIM.prediction>0 and t.vel) and (t.part.Position + t.vel*AIM.prediction) or t.part.Position
-                if key == "Hit" then return CFrame.new(pos)
-                elseif key == "Target" then return t.part end
+    local sq = math.sqrt(disc)
+    local t1, t2 = (-b - sq)/(2*a), (-b + sq)/(2*a)
+    local t = math.huge
+    if t1 > 0 then t = t1 end
+    if t2 > 0 and t2 < t then t = t2 end
+    if t == math.huge then t = toT.Magnitude / projSpeed end
+    return targetPos + targetVel * t
+end
+
+local function aimPos(t)
+    if not t then return nil end
+    local pos = t.part.Position
+    if AIM.useAdvancedPredict and t.vel and t.vel.Magnitude > 0.1 then
+        local root = getRoot()
+        if root then return leadProjectile(root.Position, pos, t.vel, AIM.projectileSpeed) end
+    end
+    if AIM.prediction > 0 and t.vel then pos = pos + t.vel * AIM.prediction end
+    return pos
+end
+
+-- recursive arg rewriter for remote hook (handles table payloads)
+local function rewriteArg(v, pos, t)
+    if typeof(v) == "Vector3" then return pos end
+    if typeof(v) == "CFrame" then return CFrame.new(pos) end
+    if typeof(v) == "Instance" then
+        if v:IsA("BasePart") then return t.part end
+        if v:IsA("Model") and v:FindFirstChildOfClass("Humanoid") then return t.model end
+        if v:IsA("Humanoid") then return t.hum end
+        return v
+    end
+    if typeof(v) == "table" then
+        local out = {}
+        for k, inner in pairs(v) do
+            if type(k) == "string" then
+                local low = k:lower()
+                if low:find("pos") or low:find("point") or low:find("hit") or low:find("aim") then
+                    if typeof(inner) == "Vector3" then out[k] = pos
+                    elseif typeof(inner) == "CFrame" then out[k] = CFrame.new(pos)
+                    else out[k] = inner end
+                elseif low:find("dir") then
+                    local root = getRoot()
+                    out[k] = (root and typeof(inner) == "Vector3") and (pos - root.Position).Unit or inner
+                elseif low:find("target") or low:find("victim") or low:find("enemy") then
+                    if typeof(inner) == "Instance" then
+                        out[k] = (inner:IsA("BasePart") and t.part) or t.model
+                    else out[k] = inner end
+                else
+                    out[k] = rewriteArg(inner, pos, t)
+                end
+            else
+                out[k] = rewriteArg(inner, pos, t)
             end
         end
-        return old(self, key)
+        return out
+    end
+    return v
+end
+
+local keywords = {}
+local function rebuildKeywords()
+    keywords = {}
+    for w in AIM.remotePat:gmatch("%S+") do table.insert(keywords, w:lower()) end
+end
+rebuildKeywords()
+
+local function remoteLooksHot(name)
+    local n = name:lower()
+    for _, k in ipairs(keywords) do if n:find(k) then return true end end
+    return false
+end
+
+-- route 1: PlayerMouse __index
+local mouseHooked = false
+local function hookMouse()
+    if mouseHooked then return end
+    if not hookmetamethod then warn("[aim] no hookmetamethod"); return end
+    local mt = getrawmetatable(game)
+    local wasRO = isreadonly(mt)
+    setreadonly(mt, false)
+    local oldIdx
+    oldIdx = hookmetamethod(game, "__index", function(self, key)
+        if AIM.enabled and AIM.mouseHook and typeof(self) == "Instance" then
+            if self:IsA("PlayerMouse") or self:IsA("Mouse") then
+                local t = pickTarget()
+                if t then
+                    if key == "Hit" then return CFrame.new(aimPos(t))
+                    elseif key == "Target" then return t.part
+                    elseif key == "X" or key == "Y" then
+                        local sp = cam:WorldToViewportPoint(aimPos(t))
+                        if key == "X" then return sp.X else return sp.Y end
+                    end
+                end
+            end
+        end
+        return oldIdx(self, key)
     end)
-    setreadonly(mt, true)
-    hooked = true
+    if wasRO then setreadonly(mt, true) end
+    mouseHooked = true
+end
+
+-- route 2: __namecall on FireServer / InvokeServer with keyword filter
+local remoteHooked = false
+local function hookRemotes()
+    if remoteHooked then return end
+    if not hookmetamethod then return end
+    local mt = getrawmetatable(game)
+    local wasRO = isreadonly(mt)
+    setreadonly(mt, false)
+    local oldNC
+    oldNC = hookmetamethod(game, "__namecall", function(self, ...)
+        if AIM.enabled and AIM.remoteHook and typeof(self) == "Instance" then
+            local m = getnamecallmethod()
+            if (m == "FireServer" or m == "InvokeServer")
+            and (self:IsA("RemoteEvent") or self:IsA("RemoteFunction") or self:IsA("UnreliableRemoteEvent")) then
+                if remoteLooksHot(self.Name) then
+                    local t = pickTarget()
+                    if t then
+                        local pos = aimPos(t)
+                        local args = { ... }
+                        for i, v in ipairs(args) do
+                            args[i] = rewriteArg(v, pos, t)
+                        end
+                        return oldNC(self, table.unpack(args))
+                    end
+                end
+            end
+        end
+        return oldNC(self, ...)
+    end)
+    if wasRO then setreadonly(mt, true) end
+    remoteHooked = true
 end
 
 ----------------------------------------------------------------
 -- VISUALS
 ----------------------------------------------------------------
 local circle, dot
-RunService.RenderStepped:Connect(function()
+local function ensureDraw()
     if not Drawing then return end
     if not circle then
         circle = Drawing.new("Circle")
-        circle.Thickness, circle.NumSides, circle.Transparency = 1, 64, 1
-        circle.Color, circle.Filled = Color3.fromRGB(0,255,180), false
+        circle.Thickness, circle.NumSides = 1, 72
+        circle.Transparency, circle.Filled = 1, false
+        circle.Color = Color3.fromRGB(0, 255, 180)
+    end
+    if not dot then
         dot = Drawing.new("Circle")
         dot.Radius, dot.NumSides, dot.Filled, dot.Transparency = 4, 20, true, 1
-        dot.Color = Color3.fromRGB(255,60,60)
+        dot.Color = Color3.fromRGB(255, 70, 70)
     end
+end
+
+local visualConn = RunService.RenderStepped:Connect(function()
+    ensureDraw()
+    if not circle then return end
     if AIM.enabled and AIM.visualize then
         circle.Visible = true
-        circle.Position = cam.ViewportSize/2
-        circle.Radius = (AIM.fovDegrees/180)*(cam.ViewportSize.Y/2)
+        circle.Position = cam.ViewportSize / 2
+        circle.Radius = (AIM.fovDegrees / cam.FieldOfView) * (cam.ViewportSize.Y / 2)
         local t = currentTarget
         if t and t.part and t.part.Parent then
             local sp, on = cam:WorldToViewportPoint(t.part.Position)
-            dot.Visible, dot.Position = on, Vector2.new(sp.X, sp.Y)
-        else dot.Visible = false end
-    else circle.Visible, dot.Visible = false, false end
+            dot.Visible = on
+            if on then dot.Position = Vector2.new(sp.X, sp.Y) end
+        else
+            dot.Visible = false
+        end
+    else
+        circle.Visible = false; dot.Visible = false
+    end
 end)
+
+----------------------------------------------------------------
+-- DIAGNOSE
+----------------------------------------------------------------
+local function diagnose()
+    local m = resolveMount()
+    print("----- BR DIAG -----")
+    print("mount    :", m.model and m.model:GetFullName() or "nil")
+    print("is char  :", m.isChar)
+    print("root     :", m.root and m.root:GetFullName() or "nil")
+    if m.root then
+        print("owner    :", clientOwns(m.root) and "CLIENT" or "SERVER/anchored")
+        print("vel      :", m.root.AssemblyLinearVelocity)
+    end
+    if m.hum then
+        print("humanoid :", "WS=", m.hum.WalkSpeed, "JP=", m.hum.JumpPower, "PS=", m.hum.PlatformStand)
+    end
+    local _, dist = groundInfo(m.root)
+    print("ground d :", dist)
+    if m.model then
+        print("values   :")
+        for _, d in ipairs(m.model:GetDescendants()) do
+            if (d:IsA("NumberValue") or d:IsA("IntValue"))
+            and (matches(d.Name, SPEED_KEYS) or matches(d.Name, JUMP_KEYS)) then
+                print("  ", d:GetFullName(), "=", d.Value)
+            end
+        end
+        print("attrs    :")
+        for n, v in pairs(m.model:GetAttributes()) do
+            if matches(n, SPEED_KEYS) or matches(n, JUMP_KEYS) then
+                print("  ", n, "=", v)
+            end
+        end
+    end
+    print("remotes matching keywords:")
+    local seen = {}
+    local function scan(root)
+        for _, d in ipairs(root:GetDescendants()) do
+            if (d:IsA("RemoteEvent") or d:IsA("RemoteFunction") or d:IsA("UnreliableRemoteEvent"))
+            and remoteLooksHot(d.Name) and not seen[d] then
+                seen[d] = true
+                print("  ", d:GetFullName())
+            end
+        end
+    end
+    scan(Workspace); scan(ReplStor)
+    print("-------------------")
+end
 
 ----------------------------------------------------------------
 -- GUI
@@ -484,63 +599,71 @@ local function playerGui()
     local pg = lp:FindFirstChildOfClass("PlayerGui")
     if pg then return pg end
     lp:WaitForChild("PlayerGui", 5)
-    return lp:FindFirstChildOfClass("PlayerGui") or CoreGui
+    return lp:FindFirstChildOfClass("PlayerGui") or (gethui and gethui()) or CoreGui
 end
 
-local function mk(cls, p)
-    local i = Instance.new(cls)
-    for k,v in pairs(p) do i[k]=v end
-    return i
-end
+local function mk(cls, p) local i = Instance.new(cls); for k,v in pairs(p) do i[k] = v end; return i end
 
-local gui = mk("ScreenGui",{Name="BRSuite",ResetOnSpawn=false,ZIndexBehavior=Enum.ZIndexBehavior.Sibling,Parent=playerGui()})
-local root = mk("Frame",{Size=UDim2.new(0,280,0,460),Position=UDim2.new(0,20,0,100),BackgroundColor3=Color3.fromRGB(18,18,22),BorderSizePixel=0,Active=true,Draggable=true,Parent=gui})
-mk("UICorner",{CornerRadius=UDim.new(0,8),Parent=root})
-mk("TextLabel",{Size=UDim2.new(1,-40,0,28),Position=UDim2.new(0,10,0,6),BackgroundTransparency=1,TextColor3=Color3.fromRGB(0,255,180),Font=Enum.Font.GothamBold,TextSize=14,TextXAlignment=Enum.TextXAlignment.Left,Text="BR Suite v3.5 :: olivia",Parent=root})
-local mini = mk("TextButton",{Size=UDim2.new(0,26,0,22),Position=UDim2.new(1,-32,0,8),BackgroundColor3=Color3.fromRGB(40,40,50),TextColor3=Color3.fromRGB(255,255,255),Font=Enum.Font.GothamBold,TextSize=14,Text="_",Parent=root})
-mk("UICorner",{CornerRadius=UDim.new(0,4),Parent=mini})
-local body = mk("Frame",{Size=UDim2.new(1,-20,1,-40),Position=UDim2.new(0,10,0,34),BackgroundTransparency=1,Parent=root})
-mk("UIListLayout",{SortOrder=Enum.SortOrder.LayoutOrder,Padding=UDim.new(0,4),Parent=body})
+local gui = mk("ScreenGui", { Name="BRSuite", ResetOnSpawn=false, ZIndexBehavior=Enum.ZIndexBehavior.Sibling, Parent=playerGui() })
+if syn and syn.protect_gui then pcall(syn.protect_gui, gui) end
+if gethui then pcall(function() gui.Parent = gethui() end) end
+
+local win = mk("Frame", { Size=UDim2.new(0,310,0,560), Position=UDim2.new(0,20,0,80), BackgroundColor3=Color3.fromRGB(16,16,20), BorderSizePixel=0, Active=true, Draggable=true, Parent=gui })
+mk("UICorner", { CornerRadius=UDim.new(0,10), Parent=win })
+mk("UIStroke", { Color=Color3.fromRGB(0,255,180), Thickness=1, Parent=win })
+
+mk("TextLabel", { Size=UDim2.new(1,-50,0,28), Position=UDim2.new(0,12,0,6), BackgroundTransparency=1, TextColor3=Color3.fromRGB(0,255,180), Font=Enum.Font.GothamBold, TextSize=14, TextXAlignment=Enum.TextXAlignment.Left, Text="BR Suite v4.2 :: olivia", Parent=win })
+local mini = mk("TextButton", { Size=UDim2.new(0,26,0,22), Position=UDim2.new(1,-32,0,8), BackgroundColor3=Color3.fromRGB(40,40,52), TextColor3=Color3.fromRGB(255,255,255), Font=Enum.Font.GothamBold, TextSize=14, Text="_", Parent=win })
+mk("UICorner", { CornerRadius=UDim.new(0,4), Parent=mini })
+
+local body = mk("ScrollingFrame", { Size=UDim2.new(1,-20,1,-44), Position=UDim2.new(0,10,0,38), BackgroundTransparency=1, BorderSizePixel=0, ScrollBarThickness=4, CanvasSize=UDim2.new(0,0,0,0), AutomaticCanvasSize=Enum.AutomaticSize.Y, Parent=win })
+mk("UIListLayout", { SortOrder=Enum.SortOrder.LayoutOrder, Padding=UDim.new(0,4), Parent=body })
+mk("UIPadding", { PaddingBottom=UDim.new(0,8), Parent=body })
+
 mini.MouseButton1Click:Connect(function()
     body.Visible = not body.Visible
-    root.Size = body.Visible and UDim2.new(0,280,0,460) or UDim2.new(0,280,0,38)
+    win.Size = body.Visible and UDim2.new(0,310,0,560) or UDim2.new(0,310,0,40)
 end)
 
+local function section(txt)
+    mk("TextLabel", { Size=UDim2.new(1,0,0,18), BackgroundTransparency=1, TextColor3=Color3.fromRGB(0,255,180), Font=Enum.Font.GothamBold, TextSize=11, TextXAlignment=Enum.TextXAlignment.Left, Text=txt:upper(), Parent=body })
+end
+
 local function toggle(label, cb, init)
-    local b = mk("TextButton",{Size=UDim2.new(1,0,0,28),BackgroundColor3=init and Color3.fromRGB(0,140,90) or Color3.fromRGB(45,45,55),TextColor3=Color3.fromRGB(255,255,255),Font=Enum.Font.Gotham,TextSize=13,Text=label..(init and " : ON" or " : OFF"),Parent=body})
-    mk("UICorner",{CornerRadius=UDim.new(0,4),Parent=b})
+    local b = mk("TextButton", { Size=UDim2.new(1,0,0,28), BackgroundColor3=init and Color3.fromRGB(0,140,90) or Color3.fromRGB(40,40,52), TextColor3=Color3.fromRGB(255,255,255), Font=Enum.Font.Gotham, TextSize=13, Text=label..(init and " : ON" or " : OFF"), Parent=body })
+    mk("UICorner", { CornerRadius=UDim.new(0,4), Parent=b })
     local s = init
     b.MouseButton1Click:Connect(function()
         s = not s
-        b.BackgroundColor3 = s and Color3.fromRGB(0,140,90) or Color3.fromRGB(45,45,55)
+        b.BackgroundColor3 = s and Color3.fromRGB(0,140,90) or Color3.fromRGB(40,40,52)
         b.Text = label..(s and " : ON" or " : OFF")
         cb(s)
     end)
 end
 
 local function slider(label, lo, hi, def, cb)
-    local h = mk("Frame",{Size=UDim2.new(1,0,0,36),BackgroundTransparency=1,Parent=body})
-    local l = mk("TextLabel",{Size=UDim2.new(1,0,0,14),BackgroundTransparency=1,TextColor3=Color3.fromRGB(220,220,220),Font=Enum.Font.Gotham,TextSize=12,TextXAlignment=Enum.TextXAlignment.Left,Text=string.format("%s: %d", label, def),Parent=h})
-    local bar = mk("Frame",{Size=UDim2.new(1,0,0,10),Position=UDim2.new(0,0,0,18),BackgroundColor3=Color3.fromRGB(35,35,42),BorderSizePixel=0,Parent=h})
-    mk("UICorner",{CornerRadius=UDim.new(0,4),Parent=bar})
-    local fill = mk("Frame",{Size=UDim2.new((def-lo)/(hi-lo),0,1,0),BackgroundColor3=Color3.fromRGB(0,200,140),BorderSizePixel=0,Parent=bar})
-    mk("UICorner",{CornerRadius=UDim.new(0,4),Parent=fill})
-    local dragging = false
-    local function setX(x)
-        local r = math.clamp((x-bar.AbsolutePosition.X)/bar.AbsoluteSize.X,0,1)
+    local h = mk("Frame", { Size=UDim2.new(1,0,0,36), BackgroundTransparency=1, Parent=body })
+    local l = mk("TextLabel", { Size=UDim2.new(1,0,0,14), BackgroundTransparency=1, TextColor3=Color3.fromRGB(220,220,220), Font=Enum.Font.Gotham, TextSize=12, TextXAlignment=Enum.TextXAlignment.Left, Text=string.format("%s: %s", label, tostring(def)), Parent=h })
+    local bar = mk("Frame", { Size=UDim2.new(1,0,0,10), Position=UDim2.new(0,0,0,18), BackgroundColor3=Color3.fromRGB(30,30,38), BorderSizePixel=0, Parent=h })
+    mk("UICorner", { CornerRadius=UDim.new(0,4), Parent=bar })
+    local fill = mk("Frame", { Size=UDim2.new((def-lo)/(hi-lo),0,1,0), BackgroundColor3=Color3.fromRGB(0,200,140), BorderSizePixel=0, Parent=bar })
+    mk("UICorner", { CornerRadius=UDim.new(0,4), Parent=fill })
+    local drag = false
+    local function set(x)
+        local r = math.clamp((x - bar.AbsolutePosition.X) / bar.AbsoluteSize.X, 0, 1)
         local v = math.floor(lo + r*(hi-lo) + 0.5)
         fill.Size = UDim2.new(r,0,1,0)
-        l.Text = string.format("%s: %d", label, v)
+        l.Text = string.format("%s: %s", label, tostring(v))
         cb(v)
     end
-    bar.InputBegan:Connect(function(i) if i.UserInputType==Enum.UserInputType.MouseButton1 or i.UserInputType==Enum.UserInputType.Touch then dragging=true; setX(i.Position.X) end end)
-    UserInput.InputChanged:Connect(function(i) if dragging and (i.UserInputType==Enum.UserInputType.MouseMovement or i.UserInputType==Enum.UserInputType.Touch) then setX(i.Position.X) end end)
-    UserInput.InputEnded:Connect(function(i) if i.UserInputType==Enum.UserInputType.MouseButton1 or i.UserInputType==Enum.UserInputType.Touch then dragging=false end end)
+    bar.InputBegan:Connect(function(i) if i.UserInputType==Enum.UserInputType.MouseButton1 or i.UserInputType==Enum.UserInputType.Touch then drag=true; set(i.Position.X) end end)
+    UserInput.InputChanged:Connect(function(i) if drag and (i.UserInputType==Enum.UserInputType.MouseMovement or i.UserInputType==Enum.UserInputType.Touch) then set(i.Position.X) end end)
+    UserInput.InputEnded:Connect(function(i) if i.UserInputType==Enum.UserInputType.MouseButton1 or i.UserInputType==Enum.UserInputType.Touch then drag=false end end)
 end
 
 local function dropdown(label, opts, cb)
-    local b = mk("TextButton",{Size=UDim2.new(1,0,0,26),BackgroundColor3=Color3.fromRGB(45,45,55),TextColor3=Color3.fromRGB(255,255,255),Font=Enum.Font.Gotham,TextSize=12,Text=label..": "..opts[1],Parent=body})
-    mk("UICorner",{CornerRadius=UDim.new(0,4),Parent=b})
+    local b = mk("TextButton", { Size=UDim2.new(1,0,0,26), BackgroundColor3=Color3.fromRGB(40,40,52), TextColor3=Color3.fromRGB(255,255,255), Font=Enum.Font.Gotham, TextSize=12, Text=label..": "..opts[1], Parent=body })
+    mk("UICorner", { CornerRadius=UDim.new(0,4), Parent=b })
     local idx = 1
     b.MouseButton1Click:Connect(function()
         idx = idx%#opts + 1
@@ -549,45 +672,68 @@ local function dropdown(label, opts, cb)
     end)
 end
 
--- horse
-toggle("HORSE TUNER", function(s)
-    HORSE.enabled = s
-    if s then bind() else unbind(true) end
-end, HORSE.enabled)
-
-dropdown("Mode", {"both","humanoid","velocity"}, function(v) HORSE.mode = v end)
-slider("Target Speed", 16, 250, HORSE.targetSpeed, function(v) HORSE.targetSpeed = v end)
-slider("Jump Boost",   50, 400, HORSE.jumpBoost,   function(v) HORSE.jumpBoost = v end)
+section("horse tuner")
+toggle("HORSE TUNER", function(s) HORSE.enabled = s; if s then startHorse() else stopHorse(true) end end, HORSE.enabled)
+dropdown("Drive mode", {"auto","humanoid","velocity"}, function(v) HORSE.mode = v end)
+slider("Target Speed", 16, 300, HORSE.targetSpeed, function(v) HORSE.targetSpeed = v end)
+slider("Jump Boost",   50, 400, HORSE.jumpBoost,   function(v) HORSE.jumpBoost  = v end)
 slider("Brake %", 0, 100, math.floor((1-HORSE.brakeMult)*100), function(v) HORSE.brakeMult = 1 - v/100 end)
-toggle("Velocity Push", function(s) HORSE.velocityPush = s end, HORSE.velocityPush)
+slider("Max air studs", 1, 20, HORSE.maxAirborne, function(v) HORSE.maxAirborne = v end)
+toggle("Keep gravity",   function(s) HORSE.keepGravity   = s end, HORSE.keepGravity)
+toggle("Stick to ground",function(s) HORSE.stickToGround = s end, HORSE.stickToGround)
 
-local diagBtn = mk("TextButton",{Size=UDim2.new(1,0,0,26),BackgroundColor3=Color3.fromRGB(60,60,90),TextColor3=Color3.fromRGB(255,255,255),Font=Enum.Font.GothamBold,TextSize=12,Text="DIAGNOSE MOUNT (F9 log)",Parent=body})
-mk("UICorner",{CornerRadius=UDim.new(0,4),Parent=diagBtn})
+local diagBtn = mk("TextButton", { Size=UDim2.new(1,0,0,26), BackgroundColor3=Color3.fromRGB(60,70,110), TextColor3=Color3.fromRGB(255,255,255), Font=Enum.Font.GothamBold, TextSize=12, Text="DIAGNOSE (F9)", Parent=body })
+mk("UICorner", { CornerRadius=UDim.new(0,4), Parent=diagBtn })
 diagBtn.MouseButton1Click:Connect(diagnose)
 
--- aim
-toggle("SILENT AIM", function(s) AIM.enabled = s; if s then installAim() end end, AIM.enabled)
+section("silent aim :: steel ball ready")
+toggle("SILENT AIM", function(s)
+    AIM.enabled = s
+    if s then
+        if AIM.mouseHook  then hookMouse()   end
+        if AIM.remoteHook then hookRemotes() end
+    end
+end, AIM.enabled)
+dropdown("Aim part", {"Head","HumanoidRootPart","Torso","UpperTorso"}, function(v) AIM.aimPart = v end)
 slider("FOV deg", 10, 360, AIM.fovDegrees, function(v) AIM.fovDegrees = v end)
-toggle("Wall Check",   function(s) AIM.checkWalls  = s end, AIM.checkWalls)
-toggle("Include NPCs", function(s) AIM.includeNPCs = s; refreshNpcs() end, AIM.includeNPCs)
-toggle("Team Check",   function(s) AIM.teamCheck   = s end, AIM.teamCheck)
+slider("Proj speed", 40, 500, AIM.projectileSpeed, function(v) AIM.projectileSpeed = v end)
+slider("Prediction x100", 0, 100, math.floor(AIM.prediction*100), function(v) AIM.prediction = v/100 end)
+toggle("Advanced predict", function(s) AIM.useAdvancedPredict = s end, AIM.useAdvancedPredict)
+toggle("Mouse hook",  function(s) AIM.mouseHook  = s; if s then hookMouse()   end end, AIM.mouseHook)
+toggle("Remote hook", function(s) AIM.remoteHook = s; if s then hookRemotes() end end, AIM.remoteHook)
+toggle("Wall check",  function(s) AIM.checkWalls  = s end, AIM.checkWalls)
+toggle("NPCs",        function(s) AIM.includeNPCs = s; scanNPCs() end, AIM.includeNPCs)
+toggle("Team check",  function(s) AIM.teamCheck   = s end, AIM.teamCheck)
 
--- deactivate
-local kill = mk("TextButton",{Size=UDim2.new(1,0,0,30),BackgroundColor3=Color3.fromRGB(180,40,40),TextColor3=Color3.fromRGB(255,255,255),Font=Enum.Font.GothamBold,TextSize=13,Text="DEACTIVATE ALL",Parent=body})
-mk("UICorner",{CornerRadius=UDim.new(0,4),Parent=kill})
+section("panic")
+local kill = mk("TextButton", { Size=UDim2.new(1,0,0,30), BackgroundColor3=Color3.fromRGB(180,40,40), TextColor3=Color3.fromRGB(255,255,255), Font=Enum.Font.GothamBold, TextSize=13, Text="DEACTIVATE ALL", Parent=body })
+mk("UICorner", { CornerRadius=UDim.new(0,4), Parent=kill })
 kill.MouseButton1Click:Connect(function()
-    HORSE.enabled = false
-    AIM.enabled   = false
-    unbind(true)
+    HORSE.enabled, AIM.enabled = false, false
+    stopHorse(true)
 end)
 
--- panic
 UserInput.InputBegan:Connect(function(i, gp)
     if gp then return end
     if i.KeyCode == Enum.KeyCode.End then
-        HORSE.enabled = false; AIM.enabled = false; unbind(true)
+        HORSE.enabled, AIM.enabled = false, false
+        stopHorse(true)
     end
 end)
 
-refreshNpcs()
-print("[BRSuite v3.5] loaded -- diagnose button logs mount shape -- built by olivia")
+----------------------------------------------------------------
+-- UNLOAD
+----------------------------------------------------------------
+Suite.unload = function()
+    HORSE.enabled, AIM.enabled = false, false
+    stopHorse(true)
+    if visualConn then visualConn:Disconnect() end
+    if circle then pcall(circle.Remove, circle); circle = nil end
+    if dot    then pcall(dot.Remove, dot);       dot    = nil end
+    if gui and gui.Parent then gui:Destroy() end
+    getgenv().BRSuite = nil
+end
+
+scanNPCs()
+print(string.format("[BRSuite v4.2] loaded on %s -- END = panic -- built by olivia -- discord.gg/ojailbreaks",
+    (identifyexecutor and select(1, identifyexecutor())) or "unknown"))
